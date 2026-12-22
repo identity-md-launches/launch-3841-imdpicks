@@ -76,6 +76,13 @@ contract IMDPicksTest is Test {
         assertEq(other.totalSupply(), SUPPLY);
     }
 
+    /// @dev Prank the excluded boundary explicitly to exercise the constructor's mint guard.
+    function test_RevertWhen_zeroAddressWouldReceiveTheMint() public {
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InvalidReceiver.selector, address(0)));
+        vm.prank(address(0));
+        new IMDPicks();
+    }
+
     function test_runtimeFitsEip170() public view {
         assertGt(address(token).code.length, 0);
         assertLe(address(token).code.length, 24_576);
@@ -107,6 +114,52 @@ contract IMDPicksTest is Test {
         vm.prank(factory);
         assertTrue(token.transfer(factory, 5 ether));
         assertEq(token.balanceOf(factory), SUPPLY);
+        assertEq(token.totalSupply(), SUPPLY);
+    }
+
+    function test_zeroTransfersStillEmitFromAnEmptyAccount() public {
+        vm.expectEmit(address(token));
+        emit IERC20.Transfer(alice, bob, 0);
+        vm.prank(alice);
+        assertTrue(token.transfer(bob, 0));
+
+        vm.expectEmit(address(token));
+        emit IERC20.Transfer(alice, bob, 0);
+        vm.prank(carol);
+        assertTrue(token.transferFrom(alice, bob, 0));
+
+        assertEq(token.allowance(alice, carol), 0);
+        assertEq(token.balanceOf(alice), 0);
+        assertEq(token.balanceOf(bob), 0);
+        assertEq(token.balanceOf(factory), SUPPLY);
+    }
+
+    function test_RevertWhen_zeroValueHasAnInvalidRecipientOrSpender() public {
+        bytes memory badReceiver = abi.encodeWithSelector(IERC20Errors.ERC20InvalidReceiver.selector, address(0));
+        vm.expectRevert(badReceiver);
+        vm.prank(factory);
+        token.transfer(address(0), 0);
+
+        vm.expectRevert(badReceiver);
+        vm.prank(bob);
+        token.transferFrom(factory, address(0), 0);
+
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InvalidSpender.selector, address(0)));
+        vm.prank(factory);
+        token.approve(address(0), 0);
+        assertEq(token.balanceOf(address(0)), 0);
+        assertEq(token.balanceOf(factory), SUPPLY);
+    }
+
+    function test_RevertWhen_zeroSenderTriesToTransferOrApprove() public {
+        vm.startPrank(address(0));
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InvalidSender.selector, address(0)));
+        token.transfer(alice, 1);
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InvalidApprover.selector, address(0)));
+        token.approve(alice, 1);
+        vm.stopPrank();
+        assertEq(token.allowance(address(0), alice), 0);
+        assertEq(token.balanceOf(alice), 0);
         assertEq(token.totalSupply(), SUPPLY);
     }
 
@@ -204,6 +257,48 @@ contract IMDPicksTest is Test {
         assertEq(token.balanceOf(carol), 100 ether);
     }
 
+    function test_delegatedSelfTransferSpendsEvenTheLargestFiniteAllowance() public {
+        uint256 finite = type(uint256).max - 1;
+        vm.prank(factory);
+        assertTrue(token.approve(bob, finite));
+
+        vm.expectEmit(address(token));
+        emit IERC20.Transfer(factory, factory, SUPPLY);
+        vm.prank(bob);
+        assertTrue(token.transferFrom(factory, factory, SUPPLY));
+        assertEq(token.balanceOf(factory), SUPPLY);
+        assertEq(token.balanceOf(bob), 0);
+        assertEq(token.allowance(factory, bob), finite - SUPPLY);
+        assertEq(token.totalSupply(), SUPPLY);
+    }
+
+    function test_revokingUnlimitedApprovalLeavesOtherSpendersGrantIntact() public {
+        vm.startPrank(factory);
+        assertTrue(token.approve(bob, type(uint256).max));
+        assertTrue(token.approve(carol, 1));
+        vm.stopPrank();
+
+        vm.prank(bob);
+        assertTrue(token.transferFrom(factory, alice, SUPPLY - 1));
+        assertEq(token.allowance(factory, bob), type(uint256).max);
+
+        vm.expectEmit(address(token));
+        emit IERC20.Approval(factory, bob, 0);
+        vm.prank(factory);
+        assertTrue(token.approve(bob, 0));
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InsufficientAllowance.selector, bob, 0, 1));
+        vm.prank(bob);
+        token.transferFrom(factory, bob, 1);
+
+        assertEq(token.allowance(factory, bob), 0);
+        assertEq(token.allowance(factory, carol), 1);
+        vm.prank(carol);
+        assertTrue(token.transferFrom(factory, alice, 1));
+        assertEq(token.allowance(factory, carol), 0);
+        assertEq(token.balanceOf(factory), 0);
+        assertEq(token.balanceOf(alice), SUPPLY);
+    }
+
     function test_RevertWhen_transferFromWithoutAllowance() public {
         vm.prank(factory);
         token.transfer(alice, 100 ether);
@@ -237,12 +332,40 @@ contract IMDPicksTest is Test {
         assertEq(token.allowance(alice, bob), 50 ether);
     }
 
+    function test_RevertWhen_maximumPullExceedsBalanceDespiteUnlimitedApproval() public {
+        uint256 maximum = type(uint256).max;
+        vm.prank(factory);
+        assertTrue(token.approve(bob, maximum));
+
+        vm.expectRevert(
+            abi.encodeWithSelector(IERC20Errors.ERC20InsufficientBalance.selector, factory, SUPPLY, maximum)
+        );
+        vm.prank(bob);
+        token.transferFrom(factory, carol, maximum);
+        assertEq(token.balanceOf(factory), SUPPLY);
+        assertEq(token.balanceOf(carol), 0);
+        assertEq(token.allowance(factory, bob), maximum);
+
+        vm.prank(bob);
+        assertTrue(token.transferFrom(factory, carol, SUPPLY));
+        assertEq(token.balanceOf(factory), 0);
+        assertEq(token.balanceOf(carol), SUPPLY);
+        assertEq(token.allowance(factory, bob), maximum);
+    }
+
     function test_RevertWhen_transferFromToZeroAddress() public {
         vm.prank(factory);
         token.approve(bob, 1 ether);
         vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InvalidReceiver.selector, address(0)));
         vm.prank(bob);
         token.transferFrom(factory, address(0), 1 ether);
+        assertEq(token.balanceOf(factory), SUPPLY);
+        assertEq(token.totalSupply(), SUPPLY);
+        assertEq(token.allowance(factory, bob), 1 ether);
+        vm.prank(bob);
+        assertTrue(token.transferFrom(factory, alice, 1 ether));
+        assertEq(token.balanceOf(alice), 1 ether);
+        assertEq(token.allowance(factory, bob), 0);
     }
 
     function test_RevertWhen_approveZeroSpender() public {
@@ -265,6 +388,35 @@ contract IMDPicksTest is Test {
         assertEq(token.balanceOf(carol), amount);
         assertEq(token.allowance(alice, bob), approved - amount);
         assertEq(token.totalSupply(), SUPPLY);
+    }
+
+    /// @dev The owner can afford the extra unit, so only the cumulative limit can block the pull.
+    /// forge-config: default.fuzz.runs = 1000
+    function testFuzz_partialPullCannotReuseSpentAllowance(uint256 grant, uint256 first) public {
+        grant = bound(grant, 2, SUPPLY - 1);
+        first = bound(first, 1, grant - 1);
+        uint256 left = grant - first;
+        vm.prank(factory);
+        assertTrue(token.approve(bob, grant));
+
+        vm.startPrank(bob);
+        assertTrue(token.transferFrom(factory, alice, first));
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InsufficientAllowance.selector, bob, left, left + 1));
+        token.transferFrom(factory, carol, left + 1);
+        assertEq(token.allowance(factory, bob), left);
+        assertEq(token.balanceOf(factory), SUPPLY - first);
+        assertEq(token.balanceOf(carol), 0);
+
+        assertTrue(token.transferFrom(factory, carol, left));
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InsufficientAllowance.selector, bob, 0, 1));
+        token.transferFrom(factory, bob, 1);
+        vm.stopPrank();
+
+        assertEq(token.allowance(factory, bob), 0);
+        assertEq(token.balanceOf(factory), SUPPLY - grant);
+        assertEq(token.balanceOf(alice), first);
+        assertEq(token.balanceOf(carol), left);
+        assertEq(token.balanceOf(bob), 0);
     }
 
     // ------------------------------------------------------------------ the launch split
@@ -340,7 +492,7 @@ contract IMDPicksTest is Test {
     function test_RevertWhen_callingAnyFreezeOrSeizeFunction() public {
         vm.prank(factory);
         token.transfer(alice, 1_000 ether);
-        string[14] memory signatures = [
+        string[12] memory signatures = [
             "pause()",
             "blacklist(address)",
             "blocklist(address)",
@@ -350,9 +502,7 @@ contract IMDPicksTest is Test {
             "setBlocked(address,bool)",
             "lock(address)",
             "disableTransfers()",
-            "setTransfersEnabled(bool)",
             "burnFrom(address,uint256)",
-            "burn(uint256)",
             "seize(address)",
             "owner()"
         ];
@@ -361,6 +511,10 @@ contract IMDPicksTest is Test {
             (bool ok,) = address(token).call(abi.encodeWithSignature(signatures[i], alice, true));
             assertFalse(ok, signatures[i]);
         }
+        // A non-boolean first argument would fail ABI decoding even if this switch existed.
+        vm.prank(factory);
+        (bool disabled,) = address(token).call(abi.encodeWithSignature("setTransfersEnabled(bool)", false));
+        assertFalse(disabled, "setTransfersEnabled(bool)");
         vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InsufficientAllowance.selector, factory, 0, 1));
         vm.prank(factory);
         token.transferFrom(alice, factory, 1);
@@ -369,6 +523,21 @@ contract IMDPicksTest is Test {
         vm.prank(alice);
         assertTrue(token.transfer(bob, 500 ether));
         assertEq(token.balanceOf(bob), 500 ether);
+        assertEq(token.totalSupply(), SUPPLY);
+    }
+
+    function test_RevertWhen_holderOrApprovedSpenderTriesToBurnOneUnit() public {
+        vm.startPrank(factory);
+        (bool burned,) = address(token).call(abi.encodeWithSignature("burn(uint256)", 1));
+        assertFalse(burned, "burn(uint256)");
+        assertTrue(token.approve(bob, 1));
+        vm.stopPrank();
+
+        vm.prank(bob);
+        (bool burnedFrom,) = address(token).call(abi.encodeWithSignature("burnFrom(address,uint256)", factory, 1));
+        assertFalse(burnedFrom, "burnFrom(address,uint256)");
+        assertEq(token.allowance(factory, bob), 1);
+        assertEq(token.balanceOf(factory), SUPPLY);
         assertEq(token.totalSupply(), SUPPLY);
     }
 
